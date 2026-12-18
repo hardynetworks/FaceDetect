@@ -10,7 +10,7 @@ Local GPU face tagging for Windows. Point it at a huge photo folder, and it find
 
 ## Install (Windows 10/11)
 
-1. Install [Python 3.12](https://www.python.org/downloads/windows/) and tick "Add python.exe to PATH".
+1. Install 64-bit [Python 3.13](https://www.python.org/downloads/windows/) (3.11 to 3.14 work; newer versions have no GPU runtime yet). You can keep other Python versions installed; setup picks a supported one.
 2. NVIDIA users: keep your GeForce driver up to date. CUDA and cuDNN come from pip; no separate CUDA install is needed.
 3. Download or clone this repository, then double-click **`setup.bat`**. It creates a `.venv` folder and picks the CUDA or DirectML runtime for your PC.
 4. Double-click **`FaceSort.bat`** to start the app.
