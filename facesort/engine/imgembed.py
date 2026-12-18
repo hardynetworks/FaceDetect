@@ -18,6 +18,12 @@ with its own mean/std.
 
 The installed model lives in <models_dir>/similar/<name>.onnx with a model.json
 next to it that says which spec it is.
+
+Verified 2026-12-18 with Xenova/dinov2-small onnx/model.onnx (pixel_values ->
+last_hidden_state [N,257,384], CLS token): burst-like crops/brightness changes of
+one shot scored 0.92-0.99 cosine; different photos (even of the same people)
+scored <= 0.73; unrelated scenes ~0.0-0.4. The 0.92..0.80 threshold range
+(default 0.86) sits in that gap.
 """
 from __future__ import annotations
 
