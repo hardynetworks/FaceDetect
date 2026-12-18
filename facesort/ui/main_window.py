@@ -20,6 +20,7 @@ from ..config import APP_NAME
 from ..library import ExportOptions, ScanOptions
 from . import theme
 from .export_page import ExportPage, export_options_for
+from .find_page import FindPage
 from .people_page import PeoplePage
 from .review_page import ReviewPage
 from .scan_page import ScanPage
@@ -31,7 +32,8 @@ from .workers import FuncWorker, JobWorker, friendly_error, stop_thread
 
 log = logging.getLogger("facesort.ui")
 
-PAGE_SCAN, PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_SETTINGS = range(5)
+PAGE_SCAN, PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_SETTINGS, PAGE_FIND = range(6)
+# PAGE_FIND sits second in the navigation but keeps its own index so Ctrl+1..5 stay as they were.
 
 
 class ScanStrip(QFrame):
@@ -185,12 +187,15 @@ class MainWindow(QMainWindow):
         self.nav_group.setExclusive(True)
         self.nav: dict[int, NavButton] = {}
         for page, text, icon, badge in ((PAGE_SCAN, "New scan", "scan", "plain"),
+                                        (PAGE_FIND, "Find a person", "find", "plain"),
                                         (PAGE_PEOPLE, "People", "people", "plain"),
                                         (PAGE_REVIEW, "Review queue", "review", "amber"),
                                         (PAGE_EXPORT, "Export folders", "export", "plain"),
                                         (PAGE_SETTINGS, "Settings", "settings", "plain")):
             b = NavButton(text, icon, badge)
-            b.setToolTip(f"{text} (Ctrl+{page + 1})")
+            b.setToolTip(f"{text} (Ctrl+{page + 1})" if page != PAGE_FIND else f"{text} (Ctrl+Shift+F)")
+            if page == PAGE_FIND:
+                b.set_tag("New")
             self.nav_group.addButton(b, page)
             self.nav[page] = b
             nv.addWidget(b)
@@ -217,7 +222,10 @@ class MainWindow(QMainWindow):
         self.review_page = ReviewPage()
         self.export_page = ExportPage()
         self.settings_page = SettingsPage()
-        for p in (self.scan_page, self.people_page, self.review_page, self.export_page, self.settings_page):
+        self.find_page = FindPage()
+        self.find_page.set_backend(backend)
+        for p in (self.scan_page, self.people_page, self.review_page, self.export_page, self.settings_page,
+                  self.find_page):
             self.stack.addWidget(p)
         self.strip = ScanStrip()
         self.strip.setVisible(False)
@@ -236,10 +244,14 @@ class MainWindow(QMainWindow):
         self.export_page.exportRequested.connect(self.start_export)
         self.settings_page.reclusterRequested.connect(self.start_recluster)
         self.settings_page.deleteRequested.connect(self.delete_library)
+        self.find_page.libraryEdited.connect(self._find_edited)
+        self.find_page.busyChanged.connect(lambda _b: self._sync_state())
+        self.find_page.browseRootRequested.connect(self._find_other_root)
 
         for i in range(5):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, lambda i=i: self.show_page(i))
         QShortcut(QKeySequence.StandardKey.Find, self, self._find)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self, lambda: self.show_page(PAGE_FIND))
         QShortcut(QKeySequence("F2"), self, self._rename)
         QShortcut(QKeySequence("Ctrl+E"), self, self.start_export)
 
@@ -289,6 +301,11 @@ class MainWindow(QMainWindow):
     def open_library(self, root: str, quiet: bool = False) -> bool:
         if self.root == root and self.lib is not None:
             return True
+        if self.find_page.busy:          # a search or export is using this library
+            if not quiet:
+                show_error(self, "A search is running", "Wait for the search or export to finish, "
+                                                         "or stop it, before switching photo folders.")
+            return False
         try:
             lib = self.backend.open(root)
         except Exception as exc:
@@ -312,6 +329,7 @@ class MainWindow(QMainWindow):
         self.review_page.set_library(lib, self.loader, root)
         self.export_page.set_library(lib, root)
         self.settings_page.set_library(root)
+        self.find_page.set_library(lib, self.loader, root)
         self.scan_page.load_defaults(root)
         self.scan_page.set_recent(self._recent())
         self.refresh_counts()
@@ -345,10 +363,12 @@ class MainWindow(QMainWindow):
     def _sync_state(self) -> None:
         has = self.lib is not None
         running = self.scan_worker is not None
-        for page in (PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT):
+        finding = self.find_page.busy
+        for page in (PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_FIND):
             self.nav[page].setEnabled(has)
-        self.scan_page.set_state(has, running)
-        self.settings_page.set_busy(running)
+        self.scan_page.set_state(has, running or finding)
+        self.settings_page.set_busy(running or finding)
+        self.find_page.set_scan_running(running)
 
     # ------------------------------------------------------------------ navigation
     def show_page(self, page: int) -> None:
@@ -358,6 +378,8 @@ class MainWindow(QMainWindow):
             self.review_page.reload()
         elif page == PAGE_EXPORT:
             self.export_page.load()
+        elif page == PAGE_FIND:
+            self.find_page.on_show()
         w = self.stack.widget(page)
         host = getattr(w, "strip_host", None)
         if host is not None and host is not self._strip_host:
@@ -381,6 +403,22 @@ class MainWindow(QMainWindow):
         if self.current_page() == PAGE_PEOPLE:
             self.people_page.panel.focus_name()
 
+    def _find_edited(self) -> None:
+        """A search scanned new photos into the library, or saved the person: refresh the other pages."""
+        if self._closing:
+            return
+        if self.loader is not None:
+            self.loader.invalidate_covers()
+        self.people_page.reload()
+        self.review_page.reload()
+        self.refresh_counts()
+
+    def _find_other_root(self, root: str) -> None:
+        if self.find_page.busy or self.scan_worker is not None:
+            return
+        if self.open_library(root):
+            self.show_page(PAGE_FIND)
+
     def _review_changed(self, pid) -> None:
         if self.loader is not None:
             self.loader.invalidate_covers()
@@ -389,7 +427,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ scan
     def start_scan(self, root: str, options: ScanOptions, output_dir: str = "") -> None:
-        if self.scan_worker is not None:
+        if self.scan_worker is not None or self.find_page.busy:
             return
         try:
             ready = self.backend.models_ready(options.quality)
@@ -583,7 +621,7 @@ class MainWindow(QMainWindow):
         return dlg
 
     def delete_library(self, confirm: bool = True) -> bool:
-        if self.lib is None or self.scan_worker is not None:
+        if self.lib is None or self.scan_worker is not None or self.find_page.busy:
             return False
         root = self.root
         if confirm:
@@ -615,6 +653,7 @@ class MainWindow(QMainWindow):
         self.review_page.set_library(None, None, None)
         self.export_page.set_library(None, None)
         self.settings_page.set_library(None)
+        self.find_page.set_library(None, None, None)
         self.setWindowTitle(APP_NAME + (" (demo)" if self.demo else ""))
         self.scan_page.set_recent(self._recent())
         self.scan_page.load_defaults(None)
@@ -646,6 +685,7 @@ class MainWindow(QMainWindow):
         s.setValue("window/geometry", self.saveGeometry())
         s.sync()
         stop_thread(self.scan_worker, 15000)
+        self.find_page.shutdown()
         if self.active_dialog is not None and self.active_dialog.worker is not None:
             stop_thread(self.active_dialog.worker, 5000)
         self.scan_page.shutdown()

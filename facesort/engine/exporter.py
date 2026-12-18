@@ -69,6 +69,56 @@ def _place(src: str, dst: str, mode: str, stats: dict) -> None:
     stats["copied"] += 1
 
 
+def mark_export_dir(out: Path) -> None:
+    """Create `out` and drop the marker file that makes later scans skip it."""
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        (out / EXPORT_MARKER).write_text("FaceSort export folder; skipped by scans.\n")
+    except OSError:
+        pass
+
+
+def place_unique(src: str, d: Path, used: dict[str, str], mode: str, stats: dict) -> Optional[str]:
+    """Put `src` into folder `d` under its own name, or "name (2).ext", "(3)"... when that
+    name is taken by another file in this run (`used`, lower-case name -> source) or by an
+    existing file of a different size. An existing target with the same size counts as
+    already exported (stats["skipped"]). Returns the file name used, or None on error
+    (stats["errors"])."""
+    name = os.path.basename(src)
+    stem, ext = os.path.splitext(name)
+    try:
+        src_size = os.path.getsize(src)
+    except OSError:
+        stats["errors"] += 1
+        return None
+    n = 1
+    while True:
+        cand = name if n == 1 else f"{stem} ({n}){ext}"
+        key = cand.lower()
+        dst = d / cand
+        if key in used:
+            n += 1
+            continue
+        if os.path.lexists(dst):
+            try:
+                same = os.path.getsize(dst) == src_size
+            except OSError:
+                same = False
+            if same:
+                stats["skipped"] += 1
+                break
+            n += 1
+            continue
+        try:
+            _place(src, str(dst), mode, stats)
+        except OSError:
+            stats["errors"] += 1
+            return None
+        break
+    used[key] = src
+    return cand
+
+
 def _xmp(names: list[str], regions: list[tuple[str, float, float, float, float]], w: int, h: int) -> str:
     subj = "".join(f"<rdf:li>{escape(n)}</rdf:li>" for n in names)
     regs = "".join(
@@ -170,11 +220,7 @@ def run_export(db, options, progress=None, cancel=None) -> tuple[dict[str, int],
     out = Path(options.output_dir)
     if not str(options.output_dir):
         raise ValueError("ExportOptions.output_dir is empty")
-    out.mkdir(parents=True, exist_ok=True)
-    try:
-        (out / EXPORT_MARKER).write_text("FaceSort export folder; skipped by scans.\n")
-    except OSError:
-        pass
+    mark_export_dir(out)
     folders = plan(db, options)
     total = sum(len(v) for v in folders.values())
     stats = {"linked": 0, "copied": 0, "skipped": 0, "fallbacks": 0, "errors": 0,
@@ -192,39 +238,7 @@ def run_export(db, options, progress=None, cancel=None) -> tuple[dict[str, int],
                 result[folder] = count
                 return result, stats
             done += 1
-            name = os.path.basename(src)
-            stem, ext = os.path.splitext(name)
-            try:
-                src_size = os.path.getsize(src)
-            except OSError:
-                stats["errors"] += 1
-                continue
-            n = 1
-            while True:
-                cand = name if n == 1 else f"{stem} ({n}){ext}"
-                key = cand.lower()
-                dst = d / cand
-                if key in used:
-                    n += 1
-                    continue
-                if os.path.lexists(dst):
-                    try:
-                        same = os.path.getsize(dst) == src_size
-                    except OSError:
-                        same = False
-                    if same:
-                        stats["skipped"] += 1
-                        break
-                    n += 1
-                    continue
-                try:
-                    _place(src, str(dst), mode, stats)
-                except OSError:
-                    stats["errors"] += 1
-                    cand = None
-                break
-            if cand is not None:
-                used[cand.lower()] = src
+            if place_unique(src, d, used, mode, stats) is not None:
                 count += 1
             if progress and (done % 25 == 0 or done == total):
                 progress(Progress("export", done, total, message=folder))

@@ -150,7 +150,6 @@ def jpeg_bytes(im: Image.Image, quality: int = 85) -> bytes:
 
 
 def make_face_thumbnail(path: str, box, full_w: Optional[int], full_h: Optional[int], size: int = 160) -> bytes:
-    crop = None
     if full_w and full_h:
         x1, y1, x2, y2 = face_crop_box(box, full_w, full_h)
         side = max(x2 - x1, 1.0)
@@ -159,8 +158,14 @@ def make_face_thumbnail(path: str, box, full_w: Optional[int], full_h: Optional[
         im, fw, fh = open_image(path, max_side=max(need, 64))
     else:
         im, fw, fh = open_image(path)
-        x1, y1, x2, y2 = face_crop_box(box, fw, fh)
-    s = im.size[0] / fw if fw else 1.0
+    return crop_face_thumbnail(im, box, fw, fh, size)
+
+
+def crop_face_thumbnail(im: Image.Image, box, full_w: int, full_h: int, size: int = 160) -> bytes:
+    """Square JPEG of a face from an already opened (possibly reduced) upright image;
+    `box` is in full-resolution pixels (full_w x full_h)."""
+    x1, y1, x2, y2 = face_crop_box(box, full_w, full_h)
+    s = im.size[0] / full_w if full_w else 1.0
     crop_box = tuple(int(round(v * s)) for v in (x1, y1, x2, y2))
     crop = im.crop(crop_box)  # out-of-bounds areas are filled black
     crop = crop.convert("RGB").resize((size, size), Image.Resampling.LANCZOS)
