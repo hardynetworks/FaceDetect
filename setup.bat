@@ -3,8 +3,8 @@ rem FaceSort one-time setup.
 rem The GPU runtime (ONNX Runtime) only ships for Python 3.11 to 3.14 so far.
 rem If your installed Python is one of those, it is used. Otherwise (for example
 rem Python 3.15) this script uses your Python to install the small "uv" tool,
-rem which downloads a private Python 3.13 just for FaceSort into the .venv
-rem folder. Your own Python install is not changed.
+rem which downloads a private Python 3.13 (kept in uv's own folder) and builds
+rem the .venv folder from it. Your own Python install is not changed.
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
