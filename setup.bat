@@ -1,28 +1,12 @@
 @echo off
-rem FaceSort one-time setup: creates a private Python environment and installs
-rem the right GPU runtime for this PC.
-rem The GPU runtime (ONNX Runtime) only ships for 64-bit Python 3.11 to 3.14,
-rem so this script looks for one of those, even if a newer Python is installed.
+rem FaceSort one-time setup.
+rem The GPU runtime (ONNX Runtime) only ships for Python 3.11 to 3.14 so far.
+rem If your installed Python is one of those, it is used. Otherwise (for example
+rem Python 3.15) this script uses your Python to install the small "uv" tool,
+rem which downloads a private Python 3.13 just for FaceSort into the .venv
+rem folder. Your own Python install is not changed.
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
-
-set PY=
-for %%V in (3.13 3.12 3.14 3.11) do (
-  if not defined PY (
-    py -%%V-64 -c "import sys" >nul 2>nul && set PY=py -%%V-64
-  )
-)
-if not defined PY (
-  echo.
-  echo FaceSort needs 64-bit Python 3.11, 3.12, 3.13 or 3.14.
-  echo The GPU runtime is not available yet for newer Python versions.
-  echo Install Python 3.13 ^(Windows installer, 64-bit^) from
-  echo   https://www.python.org/downloads/windows/
-  echo You can keep your other Python installed. Then run setup.bat again.
-  pause
-  exit /b 1
-)
-echo Using: & %PY% --version
 
 rem Rebuild the environment if it was made with an unsupported Python.
 if exist .venv\Scripts\python.exe (
@@ -31,11 +15,35 @@ if exist .venv\Scripts\python.exe (
     rmdir /s /q .venv
   )
 )
+
 if not exist .venv (
-  echo Creating Python environment...
-  %PY% -m venv .venv || goto :fail
+  set PY=
+  for %%V in (3.13 3.12 3.14 3.11) do (
+    if not defined PY (
+      py -%%V-64 -c "import sys" >nul 2>nul && set PY=py -%%V-64
+    )
+  )
+  if defined PY (
+    echo Using installed Python:
+    !PY! --version
+    !PY! -m venv .venv || goto :fail
+  ) else (
+    set BASE=
+    py -3 -c "import sys" >nul 2>nul && set BASE=py -3
+    if not defined BASE python -c "import sys" >nul 2>nul && set BASE=python
+    if not defined BASE (
+      echo No Python found. Install Python from https://www.python.org/downloads/windows/
+      goto :fail
+    )
+    echo Your Python is newer than the GPU runtime supports.
+    echo Downloading a private Python 3.13 for FaceSort ^(about 30 MB, one time^)...
+    !BASE! -m pip install --user --upgrade --quiet uv || goto :fail
+    !BASE! -m uv venv --python 3.13 --seed .venv || goto :fail
+  )
 )
+
 call .venv\Scripts\activate.bat
+python --version
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt || goto :fail
 where nvidia-smi >nul 2>nul
