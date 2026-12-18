@@ -30,6 +30,16 @@ Use **Find a person** to pull every photo of one person into a folder:
 2. Press **Search**. Photos already scanned are checked in seconds; new photos are scanned on the GPU.
 3. Answer **Him / Not him** (or press Y / N) on the possible matches; each answer re-sorts the rest. Then **Export**, optionally into year subfolders.
 
+### Duplicates
+
+**Duplicates** finds photos you have more than once:
+
+- **Exact copies:** identical files.
+- **Near duplicates** (recommended): the same photo re-saved, resized, rotated or lightly edited.
+- **Similar shots:** bursts and retakes of the same moment. Uses the GPU and downloads a ~90 MB model on first use.
+
+FaceSort suggests the best copy to keep (largest, sharpest, original name). Untick or tick Keep, then send the extras to the Recycle Bin or move them to a folder. Nothing is ever deleted permanently, and moves can be undone.
+
 Settings has **Re-group faces** (after changing match strictness) and **Delete all face data** for a library.
 
 ## Command line
@@ -41,6 +51,7 @@ python -m facesort scan "D:\Photos" --device cuda
 python -m facesort people "D:\Photos"
 python -m facesort find "D:\Photos" --ref joe1.jpg joe2.jpg joe3.jpg --name "Grandpa Joe" --out "D:\Photos Sorted\Grandpa Joe"
 python -m facesort export "D:\Photos" "D:\Photos Sorted" --mode hardlink
+python -m facesort dupes "D:\Photos" --level near    # list duplicates; add --recycle or --move-to DIR (try --dry-run)
 python -m facesort --demo                       # open the app on fake data
 ```
 

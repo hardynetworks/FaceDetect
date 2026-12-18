@@ -44,6 +44,15 @@ def choose_backend(demo: bool):
     return Library
 
 
+def choose_dupes_backend(demo: bool):
+    """The real DuplicateFinder by default; the made-up one for --demo / FACESORT_DEMO=1."""
+    if demo:
+        from .fake_duplicates import FakeDuplicateFinder
+        return FakeDuplicateFinder
+    from ..duplicates import DuplicateFinder
+    return DuplicateFinder
+
+
 def create_app(argv: Optional[Sequence[str]] = None):
     """Create (or reuse) the QApplication with FaceSort's look applied."""
     from PySide6.QtCore import Qt
@@ -54,6 +63,11 @@ def create_app(argv: Optional[Sequence[str]] = None):
     from .widgets import app_icon
 
     app = QApplication.instance()
+    if app is not None:
+        # Windows closed earlier (tests build many) are only deleteLater()'d; delete them now, or
+        # every re-applied style sheet below has to restyle them too.
+        from PySide6.QtCore import QEvent
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     if app is None:
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         app = QApplication(list(argv) if argv is not None else sys.argv)
@@ -81,7 +95,7 @@ def build(argv: Optional[Sequence[str]] = None, demo: Optional[bool] = None, res
     install_excepthook()
     demo = want_demo(argv) if demo is None else demo
     backend = choose_backend(demo)
-    win = MainWindow(backend, demo=demo, restore=restore)
+    win = MainWindow(backend, demo=demo, restore=restore, dupes_backend=choose_dupes_backend(demo))
     return app, win
 
 

@@ -49,8 +49,10 @@ def _is_hidden(entry: os.DirEntry) -> bool:
     return False
 
 
-def iter_image_files(root: str | Path, exclude: tuple[str, ...] = ()) -> Iterator[tuple[str, int, float]]:
-    """Yield (absolute path, size, mtime) of image files under root, recursively.
+def iter_image_files(root: str | Path, exclude: tuple[str, ...] = (),
+                     recursive: bool = True) -> Iterator[tuple[str, int, float]]:
+    """Yield (absolute path, size, mtime) of image files under root, recursively
+    (only root itself when recursive=False).
     Skips hidden/system folders, folders named in SKIP_DIRS, folders that contain
     an export marker file, and any folder in `exclude` (normalised absolute paths)."""
     root = os.path.abspath(str(root))
@@ -82,7 +84,8 @@ def iter_image_files(root: str | Path, exclude: tuple[str, ...] = ()) -> Iterato
                     yield os.path.join(d, e.name), st.st_size, st.st_mtime
             except OSError:
                 continue
-        stack.extend(sorted(subdirs, reverse=True))
+        if recursive:
+            stack.extend(sorted(subdirs, reverse=True))
 
 
 def quick_hash(data: bytes) -> str:

@@ -44,3 +44,14 @@ def library_dir(root: str | Path) -> Path:
     p = app_data_dir() / "libraries" / slug
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+# Image-embedding model for the duplicate finder's "similar" level, tried in order
+# (the first URL that downloads and loads wins). DINOv2 features are good at
+# "same scene / same moment"; CLIP ViT-B/32 is the fallback. Preprocessing and
+# similarity thresholds per model are in facesort/engine/imgembed.py (MODEL_SPECS).
+SIMILAR_MODEL_URLS = [
+    ("dinov2-small", "https://huggingface.co/Xenova/dinov2-small/resolve/main/onnx/model.onnx"),
+    ("dinov2-small", "https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx"),
+    ("clip-vit-b32", "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model.onnx"),
+]

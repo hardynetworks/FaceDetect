@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, Q
 from ..config import APP_NAME
 from ..library import ExportOptions, ScanOptions
 from . import theme
+from .dupes_page import DupesPage
 from .export_page import ExportPage, export_options_for
 from .find_page import FindPage
 from .people_page import PeoplePage
@@ -32,8 +33,10 @@ from .workers import FuncWorker, JobWorker, friendly_error, stop_thread
 
 log = logging.getLogger("facesort.ui")
 
-PAGE_SCAN, PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_SETTINGS, PAGE_FIND = range(6)
-# PAGE_FIND sits second in the navigation but keeps its own index so Ctrl+1..5 stay as they were.
+PAGE_SCAN, PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_SETTINGS, PAGE_FIND, PAGE_DUPES = range(7)
+# PAGE_FIND and PAGE_DUPES sit second and third in the navigation but keep their own indexes so
+# Ctrl+1..5 stay as they were.
+_SHORTCUTS = {PAGE_FIND: "Ctrl+Shift+F", PAGE_DUPES: "Ctrl+Shift+D"}
 
 
 class ScanStrip(QFrame):
@@ -143,9 +146,13 @@ class MainWindow(QMainWindow):
     libraryChanged = Signal(object)
     scanFinished = Signal(bool)        # True = completed, False = cancelled/failed
 
-    def __init__(self, backend, demo: bool = False, restore: bool = True):
+    def __init__(self, backend, demo: bool = False, restore: bool = True, dupes_backend=None):
         super().__init__()
         self.backend = backend
+        if dupes_backend is None:
+            from .app import choose_dupes_backend
+            dupes_backend = choose_dupes_backend(demo)
+        self.dupes_backend = dupes_backend
         self.demo = demo
         self.lib = None
         self.root: Optional[str] = None
@@ -188,13 +195,14 @@ class MainWindow(QMainWindow):
         self.nav: dict[int, NavButton] = {}
         for page, text, icon, badge in ((PAGE_SCAN, "New scan", "scan", "plain"),
                                         (PAGE_FIND, "Find a person", "find", "plain"),
+                                        (PAGE_DUPES, "Duplicates", "dupes", "plain"),
                                         (PAGE_PEOPLE, "People", "people", "plain"),
                                         (PAGE_REVIEW, "Review queue", "review", "amber"),
                                         (PAGE_EXPORT, "Export folders", "export", "plain"),
                                         (PAGE_SETTINGS, "Settings", "settings", "plain")):
             b = NavButton(text, icon, badge)
-            b.setToolTip(f"{text} (Ctrl+{page + 1})" if page != PAGE_FIND else f"{text} (Ctrl+Shift+F)")
-            if page == PAGE_FIND:
+            b.setToolTip(f"{text} ({_SHORTCUTS.get(page, f'Ctrl+{page + 1}')})")
+            if page in (PAGE_FIND, PAGE_DUPES):
                 b.set_tag("New")
             self.nav_group.addButton(b, page)
             self.nav[page] = b
@@ -224,8 +232,10 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage()
         self.find_page = FindPage()
         self.find_page.set_backend(backend)
+        self.dupes_page = DupesPage()
+        self.dupes_page.set_finder(dupes_backend)
         for p in (self.scan_page, self.people_page, self.review_page, self.export_page, self.settings_page,
-                  self.find_page):
+                  self.find_page, self.dupes_page):
             self.stack.addWidget(p)
         self.strip = ScanStrip()
         self.strip.setVisible(False)
@@ -247,11 +257,13 @@ class MainWindow(QMainWindow):
         self.find_page.libraryEdited.connect(self._find_edited)
         self.find_page.busyChanged.connect(lambda _b: self._sync_state())
         self.find_page.browseRootRequested.connect(self._find_other_root)
+        self.dupes_page.busyChanged.connect(lambda _b: self._sync_state())
 
         for i in range(5):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, lambda i=i: self.show_page(i))
         QShortcut(QKeySequence.StandardKey.Find, self, self._find)
         QShortcut(QKeySequence("Ctrl+Shift+F"), self, lambda: self.show_page(PAGE_FIND))
+        QShortcut(QKeySequence("Ctrl+Shift+D"), self, lambda: self.show_page(PAGE_DUPES))
         QShortcut(QKeySequence("F2"), self, self._rename)
         QShortcut(QKeySequence("Ctrl+E"), self, self.start_export)
 
@@ -330,6 +342,7 @@ class MainWindow(QMainWindow):
         self.export_page.set_library(lib, root)
         self.settings_page.set_library(root)
         self.find_page.set_library(lib, self.loader, root)
+        self.dupes_page.set_library_root(root)
         self.scan_page.load_defaults(root)
         self.scan_page.set_recent(self._recent())
         self.refresh_counts()
@@ -364,11 +377,16 @@ class MainWindow(QMainWindow):
         has = self.lib is not None
         running = self.scan_worker is not None
         finding = self.find_page.busy
+        duping = self.dupes_page.busy
         for page in (PAGE_PEOPLE, PAGE_REVIEW, PAGE_EXPORT, PAGE_FIND):
             self.nav[page].setEnabled(has)
-        self.scan_page.set_state(has, running or finding)
-        self.settings_page.set_busy(running or finding)
-        self.find_page.set_scan_running(running)
+        self.scan_page.set_state(has, running or finding or duping)
+        self.settings_page.set_busy(running or finding or duping)
+        self.find_page.set_scan_running(running or duping)
+        self.dupes_page.set_blocked("A face scan is running. Wait for it to finish or stop it first (both use "
+                                    "the GPU)." if running else
+                                    "A search for a person is running. Wait for it to finish first." if finding
+                                    else "")
 
     # ------------------------------------------------------------------ navigation
     def show_page(self, page: int) -> None:
@@ -380,6 +398,8 @@ class MainWindow(QMainWindow):
             self.export_page.load()
         elif page == PAGE_FIND:
             self.find_page.on_show()
+        elif page == PAGE_DUPES:
+            self.dupes_page.on_show()
         w = self.stack.widget(page)
         host = getattr(w, "strip_host", None)
         if host is not None and host is not self._strip_host:
@@ -427,7 +447,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ scan
     def start_scan(self, root: str, options: ScanOptions, output_dir: str = "") -> None:
-        if self.scan_worker is not None or self.find_page.busy:
+        if self.scan_worker is not None or self.find_page.busy or self.dupes_page.busy:
             return
         try:
             ready = self.backend.models_ready(options.quality)
@@ -674,6 +694,15 @@ class MainWindow(QMainWindow):
             if r != QMessageBox.StandardButton.Yes:
                 e.ignore()
                 return
+        if self.dupes_page.busy and self.scan_worker is None and not self._closing:
+            r = QMessageBox.question(self, "Duplicates are being checked",
+                                     "Stop and quit? Nothing is lost: photos already moved stay listed in the "
+                                     "action log and can be put back.",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+            if r != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
         self.shutdown()
         super().closeEvent(e)
 
@@ -686,6 +715,7 @@ class MainWindow(QMainWindow):
         s.sync()
         stop_thread(self.scan_worker, 15000)
         self.find_page.shutdown()
+        self.dupes_page.shutdown()
         if self.active_dialog is not None and self.active_dialog.worker is not None:
             stop_thread(self.active_dialog.worker, 5000)
         self.scan_page.shutdown()

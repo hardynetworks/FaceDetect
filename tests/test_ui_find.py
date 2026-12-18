@@ -122,7 +122,7 @@ def run_search(fp):
 def test_nav_item(win):
     from facesort.ui.main_window import PAGE_FIND, PAGE_PEOPLE, PAGE_SCAN
     nav = list(win.nav_group.buttons())
-    assert [b.text() for b in nav[:3]] == ["New scan", "Find a person", "People"]
+    assert [b.text() for b in nav[:4]] == ["New scan", "Find a person", "Duplicates", "People"]
     assert win.nav[PAGE_FIND]._tag == "New"
     assert win.nav[PAGE_FIND].isEnabled()
     QTest.keyClick(win, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)

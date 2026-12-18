@@ -61,21 +61,14 @@ def _normalise(pack: Path) -> None:
             shutil.rmtree(sub, ignore_errors=True)
 
 
-def download_models(quality: str = "accurate", progress=None, cancel=None) -> None:
-    """Download the pack zip to models_dir()/<pack>.zip.part, then unzip into
-    models_dir()/<pack>/. Reports Progress(stage="download", done/total in bytes).
-    Raises DownloadCancelled if the CancelToken is set."""
+def download_file(url: str, part: Path, progress=None, cancel=None, label: str = "") -> tuple[int, int]:
+    """Stream `url` into the file `part` (overwritten). Reports Progress(stage="download",
+    done/total in bytes). Raises DownloadCancelled (and deletes `part`) if cancelled.
+    Returns (bytes downloaded, Content-Length or 0)."""
     from ..library import Progress
-    if models_ready(quality):
-        if progress:
-            progress(Progress("done", 1, 1, message="Models already installed"))
-        return
-    url = MODEL_URLS[quality]
-    mdir = models_dir()
-    part = mdir / (MODEL_PACK[quality] + ".zip.part")
-    final_zip = mdir / (MODEL_PACK[quality] + ".zip")
     req = urllib.request.Request(url, headers={"User-Agent": "FaceSort"})
     t0 = time.monotonic()
+    part.parent.mkdir(parents=True, exist_ok=True)
     with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
@@ -96,7 +89,24 @@ def download_models(quality: str = "accurate", progress=None, cancel=None) -> No
                 rate = done / max(now - t0, 1e-6)
                 eta = (total - done) / rate if total and rate else 0.0
                 progress(Progress("download", done, total, rate=rate, eta_seconds=eta,
-                                  message=f"Downloading {MODEL_PACK[quality]} ({done >> 20} MB)"))
+                                  message=f"Downloading {label} ({done >> 20} MB)"))
+    return done, total
+
+
+def download_models(quality: str = "accurate", progress=None, cancel=None) -> None:
+    """Download the pack zip to models_dir()/<pack>.zip.part, then unzip into
+    models_dir()/<pack>/. Reports Progress(stage="download", done/total in bytes).
+    Raises DownloadCancelled if the CancelToken is set."""
+    from ..library import Progress
+    if models_ready(quality):
+        if progress:
+            progress(Progress("done", 1, 1, message="Models already installed"))
+        return
+    url = MODEL_URLS[quality]
+    mdir = models_dir()
+    part = mdir / (MODEL_PACK[quality] + ".zip.part")
+    final_zip = mdir / (MODEL_PACK[quality] + ".zip")
+    done, total = download_file(url, part, progress, cancel, MODEL_PACK[quality])
     os.replace(part, final_zip)
     if progress:
         progress(Progress("download", done, total or done, message="Unpacking"))

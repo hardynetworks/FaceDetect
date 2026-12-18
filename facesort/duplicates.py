@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from .library import CancelToken, PauseToken, Progress, ProgressCallback, Device
 
@@ -81,6 +81,9 @@ class DupResult:
     scanned: int = 0
     seconds: float = 0.0
     cancelled: bool = False
+    computed: int = 0                 # files read this time (the rest came from the cache)
+    errors: int = 0                   # files that could not be read / decoded
+    data: Any = field(default=None, repr=False, compare=False)   # engine.dupes.ScanData, for regroup()
 
     @property
     def reclaimable_bytes(self) -> int: return sum(g.reclaimable_bytes for g in self.groups)
@@ -97,42 +100,78 @@ class DupAction:
 
 
 class DuplicateFinder:
+    """Sensitivity -> thresholds (see engine/dupes.py for the algorithms):
+      near     pHash Hamming <= round(4 + 8*s) (4..12; 0.5 -> 8), dHash <= that + 4,
+               rotated / mirrored copies <= min(that, 6)
+      similar  cosine >= 0.92 - 0.12*s for DINOv2-small (0.92..0.80; 0.5 -> 0.86),
+               0.95 - 0.08*s for the CLIP fallback
+    """
+
     def __init__(self, root: str | Path):
         self.root = Path(root)
+        self.last_log_path: Optional[str] = None
 
     @staticmethod
     def model_ready() -> bool:
         """True if the image-embedding model for level "similar" is on disk."""
-        raise NotImplementedError
+        from .engine import imgembed
+        return imgembed.model_ready()
 
     @staticmethod
     def download_model(progress: Optional[ProgressCallback] = None,
                        cancel: Optional[CancelToken] = None) -> None:
-        raise NotImplementedError
+        """Download the similar-shot model (tries the mirrors in config.SIMILAR_MODEL_URLS).
+        Returns quietly when cancelled; raises RuntimeError when no mirror works."""
+        from .engine import imgembed
+        from .engine.models import DownloadCancelled
+        try:
+            imgembed.download_model(progress, cancel)
+        except DownloadCancelled:
+            return
 
     def scan(self, options: DupOptions, progress: Optional[ProgressCallback] = None,
              cancel: Optional[CancelToken] = None, pause: Optional[PauseToken] = None) -> DupResult:
         """Progress stages: "discover", "hash", "embed" (similar only), "group", "done".
         Worker thread only. A cancelled scan returns the groups found so far (cancelled=True)."""
-        raise NotImplementedError
+        from .engine.dupes import run_scan
+        return run_scan(str(self.root), options, progress, cancel, pause)
 
     def regroup(self, result: DupResult, sensitivity: float,
                 time_window_s: Optional[float] = None) -> DupResult:
-        """Re-group from cached data with new settings, without rescanning. Fast."""
-        raise NotImplementedError
+        """Re-group from cached data with new settings, without rescanning. Fast.
+        time_window_s is taken as given (None = any time), like DupOptions.time_window_s."""
+        import copy
+        from .engine.dupes import build_groups
+        opts = copy.copy(result.options)
+        opts.sensitivity = sensitivity
+        opts.time_window_s = time_window_s
+        groups = build_groups(result.data, opts.level, sensitivity, time_window_s) if result.data is not None else []
+        return DupResult(root=result.root, options=opts, groups=groups, scanned=result.scanned,
+                         seconds=result.seconds, cancelled=result.cancelled, computed=result.computed,
+                         errors=result.errors, data=result.data)
 
     def thumbnail(self, path: str, size: int = 256) -> bytes:
         """JPEG bytes, EXIF-rotated, longest side = size, cached."""
-        raise NotImplementedError
+        from .engine.dupes import thumbnail
+        return thumbnail(path, size)
 
     def act(self, action: DupAction, progress: Optional[ProgressCallback] = None,
             cancel: Optional[CancelToken] = None) -> dict[str, int]:
         """Recycle or move files. Never touches a file outside root. Writes a CSV
-        action log. Returns {"done", "errors", "bytes"} and sets self.last_log_path."""
-        raise NotImplementedError
+        action log. Returns {"done", "errors", "bytes"} and sets self.last_log_path.
+        Also "refused": paths outside root (counted in "errors" too, left alone).
+        "move" keeps the path relative to root under move_to (name clashes get " (2)")
+        and drops a .facesort-export marker there so later scans skip that folder."""
+        from .engine.dupes import run_act
+        stats, self.last_log_path = run_act(str(self.root), action, progress, cancel)
+        return stats
 
     @staticmethod
     def undo(log_path: str) -> dict[str, int]:
         """Undo a "move" action from its log (moves files back). Recycle Bin actions
-        are undone from the Windows Recycle Bin; returns {"restored", "errors"}."""
-        raise NotImplementedError
+        are undone from the Windows Recycle Bin; returns {"restored", "errors"}.
+        Also "skipped" (a file exists at the original path again: left alone). For a
+        recycle log: restored=0, "recycled"=count and a "note" string saying to use
+        the Recycle Bin."""
+        from .engine.dupes import undo
+        return undo(log_path)

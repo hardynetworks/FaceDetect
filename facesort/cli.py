@@ -5,6 +5,8 @@
     python -m facesort people <root>
     python -m facesort find <root> --ref a.jpg b.jpg ... --name "Grandpa Joe" --out <dir>
                        [--strictness 0.55] [--include-possible] [--by-year] [--mode hardlink|copy]
+    python -m facesort dupes <folder> [--level exact|near|similar] [--sensitivity 0.5] [--window 120]
+                       [--recycle | --move-to DIR] [--dry-run] [--device auto|cuda|directml|cpu]
     python -m facesort devices
     python -m facesort models download [--fast]
 """
@@ -175,6 +177,60 @@ def _cmd_people(a) -> int:
     return 0
 
 
+def _fmt_mb(n: int) -> str:
+    return f"{n / 1e6:.1f} MB"
+
+
+def _cmd_dupes(a) -> int:
+    from .duplicates import DupAction, DuplicateFinder, DupOptions
+    prog = LineProgress()
+    if a.level == "similar" and not DuplicateFinder.model_ready():
+        print("Image model not found; downloading...", file=sys.stderr)
+        DuplicateFinder.download_model(prog)
+        prog.end()
+        if not DuplicateFinder.model_ready():
+            print("Could not install the image model.", file=sys.stderr)
+            return 1
+    finder = DuplicateFinder(a.folder)
+    opts = DupOptions(level=a.level, sensitivity=a.sensitivity,
+                      time_window_s=a.window if a.window and a.window > 0 else None,
+                      include_subfolders=not a.no_subfolders, min_file_bytes=a.min_bytes, device=a.device)
+    if a.move_to:
+        opts.skip_dirs.append(a.move_to)
+    cancel = CancelToken()
+    try:
+        res = finder.scan(opts, prog, cancel)
+    except KeyboardInterrupt:
+        cancel.cancel()
+        prog.end()
+        print("Cancelled.")
+        return 130
+    prog.end()
+    extras: list[str] = []
+    for g in res.groups:
+        k = g.keeper
+        print(f"#{g.id} {g.kind}: {len(g.photos)} photos, {_fmt_mb(g.reclaimable_bytes)} reclaimable")
+        print(f"  keep   {k.path}  ({k.width}x{k.height}, {_fmt_mb(k.size)}; {', '.join(k.reasons)})")
+        for p in g.photos:
+            if not p.keep:
+                extras.append(p.path)
+                print(f"  extra  {p.path}  ({p.width}x{p.height}, {_fmt_mb(p.size)}; {p.kind} {p.similarity:.2f})")
+    print(f"{len(res.groups)} groups in {res.scanned} photos ({res.computed} read, the rest cached), "
+          f"{len(extras)} extra copies, {_fmt_mb(res.reclaimable_bytes)} reclaimable, {res.seconds:.1f}s")
+    if not (a.recycle or a.move_to) or not extras:
+        return 0
+    verb = "recycle" if a.recycle else f"move to {a.move_to}"
+    if a.dry_run:
+        print(f"Dry run: would {verb} {len(extras)} files ({_fmt_mb(res.reclaimable_bytes)}).")
+        return 0
+    action = DupAction(mode="recycle" if a.recycle else "move", move_to=a.move_to or "", paths=extras)
+    st = finder.act(action, prog)
+    prog.end()
+    print(f"{verb}: {st['done']} files ({_fmt_mb(st['bytes'])}), errors {st['errors']}. "
+          f"Log: {finder.last_log_path}")
+    return 0 if not st["errors"] else 1
+
+
 def _cmd_devices(a) -> int:
     for d in Library.available_devices():
         print(f"{d.key:9s} {'yes' if d.available else 'no ':3s}  {d.label}")
@@ -227,6 +283,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("root")
     p.add_argument("--all", action="store_true", help="include hidden people")
     p.set_defaults(fn=_cmd_people)
+    u = sub.add_parser("dupes", help="find duplicate / similar photos in any folder")
+    u.add_argument("folder")
+    u.add_argument("--level", default="near", choices=["exact", "near", "similar"])
+    u.add_argument("--sensitivity", type=float, default=0.5, help="0 = only very close matches, 1 = looser")
+    u.add_argument("--window", type=float, default=120.0,
+                   help="similar: only group photos taken within this many seconds (0 = any time)")
+    act = u.add_mutually_exclusive_group()
+    act.add_argument("--recycle", action="store_true", help="send the extra copies to the Recycle Bin")
+    act.add_argument("--move-to", metavar="DIR", default="", help="move the extra copies into DIR")
+    u.add_argument("--dry-run", action="store_true", help="only say what --recycle/--move-to would do")
+    u.add_argument("--min-bytes", type=int, default=10_000)
+    u.add_argument("--no-subfolders", action="store_true")
+    u.add_argument("--device", default="auto", choices=["auto", "cuda", "directml", "cpu"])
+    u.set_defaults(fn=_cmd_dupes)
     d = sub.add_parser("devices", help="list GPUs / CPU")
     d.set_defaults(fn=_cmd_devices)
     m = sub.add_parser("models", help="manage face models")
