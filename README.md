@@ -1,5 +1,52 @@
 # FaceSort
 
-Local GPU face tagging for Windows: scan a huge photo folder, group faces by person, and build one folder per person. Runs fully offline.
+Local GPU face tagging for Windows. Point it at a huge photo folder, and it finds every face, groups the faces by person, lets you name and fix the groups, then builds one folder per person. Everything runs on your PC, fully offline.
 
-(Setup instructions coming with the first release.)
+- **Face models:** InsightFace `buffalo_l` (SCRFD detector + ArcFace recogniser), run with ONNX Runtime. Downloaded once (~280 MB) on first use.
+- **GPU:** NVIDIA through CUDA, AMD or Intel through DirectML, CPU as a fallback.
+- **Person folders:** NTFS hard links by default, so no extra disk space is used and your originals are never moved or changed. Copies are used automatically when the output folder is on another drive.
+
+> InsightFace's pretrained models are licensed for non-commercial use. FaceSort is for personal use.
+
+## Install (Windows 10/11)
+
+1. Install [Python 3.12](https://www.python.org/downloads/windows/) and tick "Add python.exe to PATH".
+2. NVIDIA users: keep your GeForce driver up to date. CUDA and cuDNN come from pip; no separate CUDA install is needed.
+3. Download or clone this repository, then double-click **`setup.bat`**. It creates a `.venv` folder and picks the CUDA or DirectML runtime for your PC.
+4. Double-click **`FaceSort.bat`** to start the app.
+
+## Using it
+
+1. **New scan:** choose your photo folder and an output folder, check the GPU in "Run on", and press **Start scan**. You can pause, close the app, and resume later; only new or changed photos are processed on the next scan.
+2. **People:** name the biggest groups first. Use **Merge** when the app suggests two groups are the same person, right-click a wrong face and choose **Not this person**, or select faces and **Split into new**.
+3. **Review queue:** faces the app wasn't sure about. Select some and assign them to a person.
+4. **Create person folders:** builds `Name\`, `Unnamed_012\` and `_No_Face\` folders in the output folder. Running it again only adds what's new.
+
+Settings has **Re-group faces** (after changing match strictness) and **Delete all face data** for a library.
+
+## Command line
+
+```
+.venv\Scripts\activate
+python -m facesort devices                      # list GPU options
+python -m facesort scan "D:\Photos" --device cuda
+python -m facesort people "D:\Photos"
+python -m facesort export "D:\Photos" "D:\Photos Sorted" --mode hardlink
+python -m facesort --demo                       # open the app on fake data
+```
+
+## Where data lives
+
+`%LOCALAPPDATA%\FaceSort\` holds the models, and one folder per photo library with its database (`facesort.db`) and thumbnail cache. Face fingerprints never leave your PC. Deleting that folder removes everything FaceSort learned.
+
+## Development
+
+```
+pip install -r requirements.txt onnxruntime -r requirements-dev.txt
+set QT_QPA_PLATFORM=offscreen
+python -m pytest -q tests
+```
+
+Layout: `facesort/library.py` is the API the UI uses; `facesort/engine/` holds detection, fingerprints, grouping and export; `facesort/ui/` is the PySide6 app; `facesort/db.py` is the SQLite store.
+
+Tested so far on Linux CPU with sample photos (50 tests). The CUDA and DirectML paths and real HEIC/RAW camera files still need a first run on a Windows PC.
