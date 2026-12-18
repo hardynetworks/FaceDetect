@@ -100,6 +100,78 @@ class MergeSuggestion:
     similarity: float             # cosine similarity of centroids, 0..1
 
 
+
+# ---- Find one person (search a library for one person from reference photos) ----
+
+@dataclass
+class RefFace:
+    index: int                    # position within its reference photo
+    box: tuple[float, float, float, float]   # pixels in the upright original image
+    score: float                  # detector confidence
+    quality: float                # 0..1: size, sharpness, frontal-ness combined
+    thumbnail: bytes              # square JPEG of the face crop (~160 px)
+    embedding: "object" = field(repr=False, default=None)   # np.ndarray float32[512], normalised
+
+
+@dataclass
+class ReferencePhoto:
+    path: str
+    faces: list[RefFace]
+    chosen: Optional[int]         # index into faces FaceSort picked (largest/best); None if no face
+    status: Literal["good", "weak", "pick", "no_face", "error"]
+    note: str                     # short user-facing sentence, e.g. "Clear front view", "2 faces found: click the right one"
+    angle: Literal["front", "left", "right", "unknown"] = "unknown"   # rough yaw from landmarks
+
+
+@dataclass
+class ReferenceSet:
+    """What the search uses. Build it with Library.build_reference(...)."""
+    name: str
+    embeddings: "object" = field(repr=False, default=None)  # np.ndarray float32[K,512]
+    weights: "object" = field(repr=False, default=None)     # np.ndarray float32[K]; weak refs count less
+    strength: Literal["weak", "ok", "strong"] = "ok"
+    strength_note: str = ""       # e.g. "Front, side and a younger photo. Add one from another decade to find more old pictures."
+
+
+@dataclass
+class FindOptions:
+    strictness: float = 0.55      # 0 = find more (check more), 1 = fewer mistakes
+    include_small_faces: bool = False   # include faces under ScanOptions.min_face_px
+    scan_new_photos: bool = True  # also detect+fingerprint photos not scanned yet (adds them to the library too)
+    scan_options: Optional[ScanOptions] = None   # device etc. for the new-photo scan; defaults if None
+
+
+@dataclass
+class FindMatch:
+    face_id: int
+    photo_id: int
+    path: str
+    similarity: float             # 0..1 score shown as a percent
+    sure: bool                    # True = sure match; False = possible, ask the user
+    taken: Optional[float] = None # EXIF DateTimeOriginal as a unix time, else file mtime
+
+
+@dataclass
+class FindResult:
+    reference: ReferenceSet
+    matches: list[FindMatch]      # best per photo only (one match per photo), sorted by similarity desc
+    searched_photos: int = 0
+    seconds: float = 0.0
+
+    @property
+    def sure(self) -> list[FindMatch]: return [m for m in self.matches if m.sure]
+    @property
+    def possible(self) -> list[FindMatch]: return [m for m in self.matches if not m.sure]
+
+
+@dataclass
+class FindExportOptions:
+    output_dir: str = ""
+    mode: ExportMode = "hardlink"
+    by_year: bool = False                 # <output>/<YYYY>/file
+    unchecked: Literal["skip", "subfolder"] = "skip"   # "subfolder" puts unanswered possibles in <output>/Check
+
+
 class Library:
     """See module docstring. Every method below must be implemented."""
 
@@ -366,6 +438,58 @@ class Library:
             _recent_file().write_text(json.dumps(roots, indent=1), encoding="utf-8")
         except OSError:
             pass
+
+    # ---- Find one person ----
+    def analyze_reference_photos(self, paths: list[str], device: Device = "auto") -> list[ReferencePhoto]:
+        """Detect + fingerprint faces in the given photos (may be outside root).
+        Blocking: call from a worker thread. Picks the best face per photo; for
+        photos with several sizeable faces and no clear winner, status="pick"."""
+        raise NotImplementedError
+
+    def reference_from_person(self, person_id: int, max_faces: int = 12) -> list[ReferencePhoto]:
+        """Use an already-named person's best, most varied faces as references (fast, no detection)."""
+        raise NotImplementedError
+
+    def build_reference(self, name: str, photos: list[ReferencePhoto],
+                        chosen: Optional[dict[int, int]] = None) -> ReferenceSet:
+        """chosen maps photo index -> face index for photos the user picked a face in.
+        Skips photos with no face. Computes strength + strength_note (variety of angle,
+        how similar the refs are to each other, count). Raises ValueError if no usable face."""
+        raise NotImplementedError
+
+    def find_person(self, ref: ReferenceSet, options: FindOptions,
+                    progress: Optional[ProgressCallback] = None,
+                    cancel: Optional[CancelToken] = None,
+                    pause: Optional[PauseToken] = None) -> FindResult:
+        """Stage "find_saved": score every stored face (fast, vectorised). Stage "find_new"
+        (if scan_new_photos): run the normal scan pipeline on pending photos, scoring new
+        faces as they come. Progress.faces_found = sure matches so far, Progress.people =
+        possible matches so far (reused fields). Worker thread only."""
+        raise NotImplementedError
+
+    def refine_find(self, result: FindResult, confirmed_face_ids: list[int],
+                    rejected_face_ids: list[int], strictness: Optional[float] = None) -> FindResult:
+        """Re-score using confirmed faces as extra references and rejected faces as
+        negatives. Confirmed stay sure; rejected are dropped. Fast (no detection)."""
+        raise NotImplementedError
+
+    def export_find(self, result: FindResult, options: FindExportOptions,
+                    confirmed_face_ids: Optional[list[int]] = None,
+                    rejected_face_ids: Optional[list[int]] = None,
+                    removed_photo_ids: Optional[list[int]] = None,
+                    progress: Optional[ProgressCallback] = None,
+                    cancel: Optional[CancelToken] = None) -> dict[str, int]:
+        """Export sure matches + confirmed possibles (minus removed/rejected). Unanswered
+        possibles per options.unchecked. Same hard-link/copy/collision rules as export().
+        Returns {"exported", "check", "linked", "copied", "skipped", "errors"}."""
+        raise NotImplementedError
+
+    def save_find_as_person(self, result: FindResult, name: str,
+                            confirmed_face_ids: Optional[list[int]] = None,
+                            rejected_face_ids: Optional[list[int]] = None) -> int:
+        """Create (or reuse, if a person with this exact name exists) a named person
+        and assign + lock the sure and confirmed faces. Returns person id."""
+        raise NotImplementedError
 
     # ---- helpers (not part of the UI contract) ----
     def export_dirs(self) -> list[str]:
