@@ -214,8 +214,12 @@ def discover(lib, progress=None, cancel=None, exclude: tuple[str, ...] = ()) -> 
     return len(seen), need, True
 
 
-def run_scan(lib, options, progress=None, cancel=None, pause=None) -> dict:
-    """See Library.scan. Returns a summary dict."""
+def run_scan(lib, options, progress=None, cancel=None, pause=None, on_faces=None) -> dict:
+    """See Library.scan. Returns a summary dict.
+
+    on_faces(photo_id, path, face_ids, boxes, embeddings), if given, is called for each
+    processed photo right after its faces are written (before the commit); used by
+    Find one person to score new faces as they come."""
     from ..library import Progress
     from .embedder import align_face
     db = lib.db
@@ -232,6 +236,9 @@ def run_scan(lib, options, progress=None, cancel=None, pause=None) -> dict:
             progress(Progress("detect", 0, total, message="Loading face models"))
         models = Models.get(options.quality, options.device)
         summary["device"] = models.device
+        # embeddings of different model packs are not comparable; remember which one made them
+        if db.get_meta("model_quality") is None:
+            db.set_meta("model_quality", options.quality)
         n_threads = max(2, min(4, (os.cpu_count() or 4) - 1))
         window = n_threads * 3
         meter = RateMeter()
@@ -259,8 +266,13 @@ def run_scan(lib, options, progress=None, cancel=None, pause=None) -> dict:
                 e = embs[k:k + len(cr)]
                 k += len(cr)
                 db.conn.execute("DELETE FROM faces WHERE photo_id=?", (dec.photo_id,))
-                db.add_faces(dec.photo_id, boxes, scores, lms, e)
+                ids = db.add_faces(dec.photo_id, boxes, scores, lms, e)
                 db.mark_photo(dec.photo_id, "done", width=dec.width, height=dec.height)
+                if on_faces is not None:
+                    try:
+                        on_faces(dec.photo_id, dec.path, ids, boxes, e)
+                    except Exception as ex:  # noqa: BLE001 - a listener must not break the scan
+                        log.warning("on_faces listener failed: %s", ex)
                 faces_found += len(cr)
             batch.clear()
 

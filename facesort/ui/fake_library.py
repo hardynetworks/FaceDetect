@@ -8,6 +8,10 @@ two SQLite connections on one database file.
 
 Extra (non-contract) methods the UI uses when present: create_person,
 delete_all_data. See facesort.ui.widgets.create_person_with_faces.
+
+Find one person: the fake "detects" faces in reference photos at fixed spots
+(see write_demo_reference), and its find_person attaches `latest_matches`
+(newest first) to each Progress so the UI's live grid can be exercised.
 """
 from __future__ import annotations
 
@@ -22,8 +26,9 @@ from pathlib import Path
 from typing import Optional
 
 from ..db import Face, Person, Photo
-from ..library import (CancelToken, DeviceInfo, ExportOptions, MergeSuggestion, PauseToken,
-                       Progress, ProgressCallback, ScanOptions)
+from ..library import (CancelToken, DeviceInfo, ExportOptions, FindExportOptions, FindMatch, FindOptions,
+                       FindResult, MergeSuggestion, PauseToken, Progress, ProgressCallback, RefFace,
+                       ReferencePhoto, ReferenceSet, ScanOptions)
 
 DEMO_ROOT = r"C:\Users\Demo\Pictures\Family Archive" if os.name == "nt" else "/home/demo/Pictures/Family Archive"
 
@@ -69,6 +74,7 @@ class _Store:
     next_person: int = 1
     next_face: int = 1
     scanned: bool = False
+    find_new_done: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
 
 
@@ -528,3 +534,319 @@ class FakeLibrary:
             _STORES.pop(_key(self._root_str), None)
         if self._root_str in _RECENTS:
             _RECENTS.remove(self._root_str)
+
+    # ---- Find one person ----
+    def analyze_reference_photos(self, paths: list[str], device="auto") -> list[ReferencePhoto]:
+        out = []
+        for path in paths:
+            time.sleep(0.25 * self.TIME_SCALE)
+            out.append(_fake_analyze(path))
+        return out
+
+    def reference_from_person(self, person_id: int, max_faces: int = 12) -> list[ReferencePhoto]:
+        st = self._st
+        with st.lock:
+            if person_id not in st.people:
+                raise KeyError(f"person {person_id} not found")
+            fs = sorted((f for f in st.faces.values() if f.person_id == person_id), key=lambda f: -f.score)
+            seen, picked = set(), []
+            for f in fs:
+                if f.photo_id not in seen:
+                    seen.add(f.photo_id)
+                    picked.append(f)
+                if len(picked) >= max_faces:
+                    break
+            paths = {f.id: st.photos[f.photo_id].path for f in picked}
+        out = []
+        for i, f in enumerate(picked):
+            angle = ("front", "left", "right")[i % 3]
+            face = RefFace(0, (1200.0, 800.0, 1800.0, 1600.0), f.score, min(1.0, f.score + 0.05),
+                           self.face_thumbnail(f.id, 160))
+            rp = ReferencePhoto(paths[f.id], [face], 0, "good" if f.score > 0.7 else "weak",
+                                "From People" if f.score > 0.7 else "From People: a bit blurry, counts less", angle)
+            rp._fake_person = person_id
+            out.append(rp)
+        return out
+
+    def build_reference(self, name: str, photos: list[ReferencePhoto],
+                        chosen: Optional[dict[int, int]] = None) -> ReferenceSet:
+        chosen = chosen or {}
+        good = weak = 0
+        angles, person = set(), None
+        for i, ph in enumerate(photos):
+            idx = chosen.get(i, ph.chosen)
+            if not ph.faces or ph.status in ("no_face", "error") or idx is None:
+                continue
+            if ph.status == "weak" or ph.faces[idx].quality < 0.5:
+                weak += 1
+            else:
+                good += 1
+            angles.add(ph.angle)
+            person = person or getattr(ph, "_fake_person", None)
+        n = good + weak
+        if not n:
+            raise ValueError("None of these photos has a usable face")
+        score = good + 0.5 * weak
+        if score >= 4 and len(angles - {"unknown"}) >= 2:
+            strength, note = "strong", ("Front, side and a younger photo. Add one more from a different decade "
+                                        "to catch even more old pictures.")
+        elif score >= 2:
+            strength, note = "ok", "A good start. Add 2 or 3 more from other angles and ages to find more."
+        else:
+            strength, note = "weak", "One clear photo is not much to go on. Add 3 or 4 more for better results."
+        if person is None:
+            with self._st.lock:
+                counts: dict[int, int] = {}
+                for f in self._st.faces.values():
+                    if f.person_id is not None:
+                        counts[f.person_id] = counts.get(f.person_id, 0) + 1
+            person = max(counts, key=counts.get) if counts else None
+        return ReferenceSet(name, {"fake_person": person, "count": n}, None, strength, note)
+
+    def _fake_target(self, ref: ReferenceSet):
+        pid = (ref.embeddings or {}).get("fake_person") if isinstance(ref.embeddings, dict) else None
+        p = self._st.people.get(pid) if pid is not None else None
+        return pid, (p.look if p else 0)
+
+    def _score(self, f: _F, pid, look) -> float:
+        rng = random.Random(f.id * 7919)
+        if pid is not None and f.person_id == pid:
+            return rng.uniform(0.6, 0.78) if rng.random() < 0.07 else rng.uniform(0.8, 0.99)
+        if f.look == look:
+            return rng.uniform(0.58, 0.79)
+        if f.person_id is None and rng.random() < 0.18:
+            return rng.uniform(0.56, 0.7)
+        return rng.uniform(0.05, 0.4)
+
+    def find_person(self, ref: ReferenceSet, options: FindOptions, progress=None, cancel=None,
+                    pause=None) -> FindResult:
+        st = self._st
+        t0 = time.time()
+        pid, look = self._fake_target(ref)
+        sure_thr = 0.62 + 0.25 * options.strictness
+        keep_thr = 0.45 + 0.2 * options.strictness
+        best: dict[int, FindMatch] = {}
+        order: list[FindMatch] = []
+
+        def consider(f: _F, sim: Optional[float] = None) -> None:
+            sim = self._score(f, pid, look) if sim is None else sim
+            if sim < keep_thr:
+                return
+            ph = st.photos[f.photo_id]
+            m = FindMatch(f.id, f.photo_id, ph.path, round(sim, 4), sim >= sure_thr, ph.mtime)
+            old = best.get(f.photo_id)
+            if old is None or old.similarity < m.similarity:
+                best[f.photo_id] = m
+                order.append(m)
+
+        def report(stage, done, total, rate=0.0, eta=0.0, msg=""):
+            if progress:
+                ms = list(best.values())
+                p = Progress(stage, done, total, faces_found=sum(1 for m in ms if m.sure),
+                             people=sum(1 for m in ms if not m.sure), rate=rate, eta_seconds=eta, message=msg)
+                seen, latest = set(), []
+                for m in reversed(order):
+                    cur = best.get(m.photo_id)
+                    if cur is m and m.photo_id not in seen:
+                        seen.add(m.photo_id)
+                        latest.append(m)
+                    if len(latest) >= 48:
+                        break
+                p.latest_matches = latest
+                progress(p)
+
+        with st.lock:
+            faces = list(st.faces.values())
+            n_saved = len({f.photo_id for f in faces})
+        steps = 6
+        report("find_saved", 0, n_saved, msg="Checking saved face fingerprints")
+        for k in range(steps):
+            if cancel and cancel.cancelled:
+                break
+            if pause:
+                pause.wait(cancel)
+            time.sleep(0.08 * self.TIME_SCALE)
+            for f in faces[k * len(faces) // steps:(k + 1) * len(faces) // steps]:
+                consider(f)
+            report("find_saved", n_saved * (k + 1) // steps, n_saved)
+        searched = n_saved
+        if options.scan_new_photos and not st.find_new_done and not (cancel and cancel.cancelled):
+            total, step = 160, 8
+            rng = random.Random(4242)
+            t1 = time.time()
+            report("find_new", 0, total, msg="Starting the face model")
+            for done in range(step, total + step, step):
+                if pause:
+                    pause.wait(cancel)
+                if cancel and cancel.cancelled:
+                    break
+                time.sleep(0.05 * self.TIME_SCALE)
+                with st.lock:
+                    base = max(st.photos) if st.photos else 0
+                    for i in range(step):
+                        ph_id = base + i + 1
+                        st.photos[ph_id] = Photo(ph_id, os.path.join(st.root, "Phone 2023", f"IMG_{ph_id:05d}.jpg"),
+                                                 2_100_000, 1.69e9 + ph_id * 60, f"fn{ph_id}", 4000, 3000,
+                                                 "done", None, 0)
+                        if rng.random() < 0.35:
+                            fid = _add_face(st, ph_id, None, rng.uniform(0.6, 0.97), look)
+                            consider(st.faces[fid], rng.uniform(0.6, 0.79) if rng.random() < 0.15
+                                     else rng.uniform(0.8, 0.99))
+                        elif rng.random() < 0.3:
+                            _add_face(st, ph_id, None, rng.uniform(0.6, 0.95), 100 + rng.randint(0, 9))
+                searched += step
+                el = max(1e-6, time.time() - t1)
+                rate = done / el
+                report("find_new", done, total, rate=rate, eta=(total - done) / max(rate, 1e-6))
+            else:
+                st.find_new_done = True
+        matches = sorted(best.values(), key=lambda m: -m.similarity)
+        if progress:
+            report("done", 1, 1, msg="Search finished")
+        return FindResult(ref, matches, searched, time.time() - t0)
+
+    def refine_find(self, result: FindResult, confirmed_face_ids: list[int], rejected_face_ids: list[int],
+                    strictness: Optional[float] = None) -> FindResult:
+        time.sleep(0.05 * self.TIME_SCALE)
+        st = self._st
+        conf, rej = set(confirmed_face_ids or []), set(rejected_face_ids or [])
+        with st.lock:
+            look_of = {m.face_id: st.faces[m.face_id].look for m in result.matches if m.face_id in st.faces}
+        yes_looks = {look_of.get(f) for f in conf}
+        no_looks = {look_of.get(f) for f in rej}
+        out = []
+        for m in result.matches:
+            if m.face_id in rej:
+                continue
+            m = FindMatch(m.face_id, m.photo_id, m.path, m.similarity, m.sure, m.taken)
+            if m.face_id in conf:
+                m.sure = True
+            elif not m.sure:
+                coin = random.Random(m.face_id * 31 + len(conf) + 3 * len(rej)).random()
+                lk = look_of.get(m.face_id)
+                if lk in yes_looks and coin < 0.5:
+                    m.sure, m.similarity = True, min(0.99, m.similarity + 0.1)
+                elif lk in no_looks and coin < 0.6:
+                    continue
+            out.append(m)
+        out.sort(key=lambda m: -m.similarity)
+        return FindResult(result.reference, out, result.searched_photos, result.seconds)
+
+    def _find_selection(self, result, confirmed, rejected, removed):
+        conf, rej, rem = set(confirmed or []), set(rejected or []), set(removed or [])
+        export, check = [], []
+        for m in result.matches:
+            if m.face_id in rej or m.photo_id in rem:
+                continue
+            if m.sure or m.face_id in conf:
+                export.append(m)
+            else:
+                check.append(m)
+        return export, check
+
+    def export_find(self, result: FindResult, options: FindExportOptions, confirmed_face_ids=None,
+                    rejected_face_ids=None, removed_photo_ids=None, progress=None, cancel=None) -> dict[str, int]:
+        if not options.output_dir:
+            raise ValueError("No output folder chosen")
+        export, check = self._find_selection(result, confirmed_face_ids, rejected_face_ids, removed_photo_ids)
+        if options.unchecked != "subfolder":
+            check = []
+        total = len(export) + len(check)
+        t0 = time.time()
+        done = 0
+        for k in range(0, total, 25):
+            if cancel and cancel.cancelled:
+                break
+            time.sleep(0.03 * self.TIME_SCALE)
+            done = min(total, k + 25)
+            el = max(1e-6, time.time() - t0)
+            if progress:
+                progress(Progress("export", done, total, rate=done / el,
+                                  eta_seconds=(total - done) / max(done / el, 1e-6), message="Linking photos"))
+        if progress:
+            progress(Progress("done", total, total))
+        linked = len(export) + len(check) if options.mode == "hardlink" else 0
+        return {"exported": len(export), "check": len(check), "linked": linked,
+                "copied": total - linked, "skipped": 0, "errors": 0}
+
+    def save_find_as_person(self, result: FindResult, name: str, confirmed_face_ids=None,
+                            rejected_face_ids=None) -> int:
+        export, _check = self._find_selection(result, confirmed_face_ids, rejected_face_ids, None)
+        st = self._st
+        with st.lock:
+            pid = next((p.id for p in st.people.values() if p.name == name), None)
+            if pid is None:
+                pid = self.create_person(name)
+            for m in export:
+                f = st.faces.get(m.face_id)
+                if f is not None:
+                    f.person_id, f.locked = pid, True
+        return pid
+
+
+# --------------------------------------------------------------------------- fake reference photos
+
+def _ref_layout(w: int, h: int, n: int) -> list[tuple[float, float, float, float]]:
+    """Where write_demo_reference draws its faces (and where the fake 'detector' finds them)."""
+    fs = min(w / (n + 0.6), h * 0.62)
+    out = []
+    for i in range(n):
+        cx, cy = (i + 0.5) * w / n, h * 0.47
+        tx, ty = cx - fs / 2, cy - fs / 2           # tile corner; the face sits at (0.5, 0.55) of the tile
+        out.append((tx + fs * 0.23, ty + fs * 0.18, tx + fs * 0.77, ty + fs * 0.90))
+    return out
+
+
+def write_demo_reference(path, looks=(0,), variant: int = 0, size=(800, 600)) -> str:
+    """Draw a fake reference photo with cartoon faces where the fake detector expects them."""
+    from PIL import Image, ImageDraw
+    w, h = size
+    rng = random.Random(variant)
+    top = (rng.randint(50, 120), rng.randint(70, 130), rng.randint(110, 170))
+    bottom = (rng.randint(30, 80), rng.randint(40, 90), rng.randint(30, 70))
+    img = Image.new("RGB", (w, h), top)
+    d = ImageDraw.Draw(img)
+    for y in range(h):
+        t = y / max(1, h - 1)
+        d.line([(0, y), (w, y)], fill=tuple(int(a + (b - a) * t) for a, b in zip(top, bottom)))
+    n = len(looks)
+    fs = int(min(w / (n + 0.6), h * 0.62))
+    for i, look in enumerate(looks):
+        face = Image.open(io.BytesIO(_draw_face(look, variant + i, fs))).convert("RGB")
+        cx, cy = (i + 0.5) * w / n, h * 0.47
+        mask = Image.new("L", (fs, fs), 0)
+        ImageDraw.Draw(mask).ellipse([fs * 0.08, fs * 0.04, fs * 0.92, fs * 0.99], fill=255)
+        img.paste(face, (int(cx - fs / 2), int(cy - fs / 2)), mask)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    img.save(str(path), "JPEG", quality=88)
+    return str(path)
+
+
+def _fake_analyze(path: str) -> ReferencePhoto:
+    from PIL import Image, ImageOps
+    name = os.path.basename(path).lower()
+    try:
+        img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    except Exception:
+        return ReferencePhoto(path, [], None, "error", "Couldn't open this file")
+    if any(k in name for k in ("noface", "landscape", "sunset")):
+        return ReferencePhoto(path, [], None, "no_face", "No face found in this photo")
+    multi = any(k in name for k in ("group", "party", "xmas", "family"))
+    boxes = _ref_layout(img.width, img.height, 2 if multi else 1)
+    faces = []
+    for i, b in enumerate(boxes):
+        bw = b[2] - b[0]
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        half = bw * 0.8
+        crop = img.crop((int(cx - half), int(cy - half), int(cx + half), int(cy + half))).resize((160, 160))
+        blurry = "blur" in name
+        faces.append(RefFace(i, b, 0.93 - 0.05 * i, 0.4 if blurry else 0.85 - 0.1 * i, _jpeg(crop)))
+    if multi:
+        return ReferencePhoto(path, faces, 0, "pick", f"{len(faces)} faces found: click the right one", "front")
+    if "blur" in name:
+        return ReferencePhoto(path, faces, 0, "weak", "A bit blurry: used, but counts less", "front")
+    if any(k in name for k in ("side", "beach", "profile")):
+        return ReferencePhoto(path, faces, 0, "good", "Good side angle", "left")
+    if any(k in name for k in ("scan_", "old", "young")):
+        return ReferencePhoto(path, faces, 0, "good", "Younger photo: helps find old pictures", "front")
+    return ReferencePhoto(path, faces, 0, "good", "Clear front view", "front")

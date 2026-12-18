@@ -22,6 +22,14 @@ Local GPU face tagging for Windows. Point it at a huge photo folder, and it find
 3. **Review queue:** faces the app wasn't sure about. Select some and assign them to a person.
 4. **Create person folders:** builds `Name\`, `Unnamed_012\` and `_No_Face\` folders in the output folder. Running it again only adds what's new.
 
+### Find one person
+
+Use **Find a person** to pull every photo of one person into a folder:
+
+1. Drop in 4 or 5 photos of them (different ages and angles work best), or pick someone already named in People. In a group photo, click the right face.
+2. Press **Search**. Photos already scanned are checked in seconds; new photos are scanned on the GPU.
+3. Answer **Him / Not him** (or press Y / N) on the possible matches; each answer re-sorts the rest. Then **Export**, optionally into year subfolders.
+
 Settings has **Re-group faces** (after changing match strictness) and **Delete all face data** for a library.
 
 ## Command line
@@ -31,6 +39,7 @@ Settings has **Re-group faces** (after changing match strictness) and **Delete a
 python -m facesort devices                      # list GPU options
 python -m facesort scan "D:\Photos" --device cuda
 python -m facesort people "D:\Photos"
+python -m facesort find "D:\Photos" --ref joe1.jpg joe2.jpg joe3.jpg --name "Grandpa Joe" --out "D:\Photos Sorted\Grandpa Joe"
 python -m facesort export "D:\Photos" "D:\Photos Sorted" --mode hardlink
 python -m facesort --demo                       # open the app on fake data
 ```

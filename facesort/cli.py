@@ -3,6 +3,8 @@
     python -m facesort scan <root> [--device auto|cuda|directml|cpu] [--fast] [--strictness 0.55]
     python -m facesort export <root> <out> [--mode hardlink|copy|shortcut] [--xmp] [--no-unnamed] [--no-noface]
     python -m facesort people <root>
+    python -m facesort find <root> --ref a.jpg b.jpg ... --name "Grandpa Joe" --out <dir>
+                       [--strictness 0.55] [--include-possible] [--by-year] [--mode hardlink|copy]
     python -m facesort devices
     python -m facesort models download [--fast]
 """
@@ -13,7 +15,8 @@ import shutil
 import sys
 import time
 
-from .library import CancelToken, ExportOptions, Library, Progress, ScanOptions
+from .library import (CancelToken, ExportOptions, FindExportOptions, FindOptions, Library, Progress,
+                      ScanOptions)
 
 
 def _fmt_eta(s: float) -> str:
@@ -111,6 +114,55 @@ def _cmd_export(a) -> int:
     return 0
 
 
+def _cmd_find(a) -> int:
+    prog = LineProgress()
+    if not Library.models_ready("accurate"):
+        print("Face models not found; downloading...", file=sys.stderr)
+        Library.download_models("accurate", prog)
+        prog.end()
+    lib = Library.open(a.root)
+    photos = lib.analyze_reference_photos(a.ref, a.device)
+    for i, ph in enumerate(photos, 1):
+        print(f"ref {i}: {ph.path}  {ph.status}: {ph.note}")
+    try:
+        ref = lib.build_reference(a.name, photos)
+    except ValueError as e:
+        print(f"Cannot search: {e}", file=sys.stderr)
+        lib.close()
+        return 2
+    print(f"Reference: {ref.strength}. {ref.strength_note}")
+    cancel = CancelToken()
+    opts = FindOptions(strictness=a.strictness, scan_new_photos=not a.no_scan,
+                       scan_options=ScanOptions(device=a.device))
+    try:
+        res = lib.find_person(ref, opts, prog, cancel)
+    except KeyboardInterrupt:
+        cancel.cancel()
+        prog.end()
+        lib.db.commit()
+        print("Cancelled.")
+        return 130
+    prog.end()
+    print(f"Searched {res.searched_photos} photos in {res.seconds:.1f}s: "
+          f"{len(res.sure)} sure, {len(res.possible)} possible matches")
+    confirmed = [m.face_id for m in res.possible] if a.include_possible else []
+    st = lib.export_find(res, FindExportOptions(output_dir=a.out, mode=a.mode, by_year=a.by_year,
+                                                unchecked="skip" if a.include_possible else "subfolder"),
+                         confirmed_face_ids=confirmed, progress=prog)
+    prog.end()
+    print(f"Exported {st['exported']} photos to {a.out}"
+          + (f", {st['check']} to check in {a.out}{os_sep()}Check" if st["check"] else "")
+          + f" (linked {st['linked']}, copied {st['copied']}, already there {st['skipped']},"
+            f" errors {st['errors']})")
+    lib.close()
+    return 0
+
+
+def os_sep() -> str:
+    import os
+    return os.sep
+
+
 def _cmd_people(a) -> int:
     lib = Library.open(a.root)
     people = lib.people(include_hidden=a.all)
@@ -158,6 +210,19 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--no-noface", action="store_true")
     e.add_argument("--min-photos", type=int, default=1)
     e.set_defaults(fn=_cmd_export)
+    f = sub.add_parser("find", help="find one person from a few reference photos and export their photos")
+    f.add_argument("root")
+    f.add_argument("--ref", nargs="+", required=True, help="4-5 photos of the person")
+    f.add_argument("--name", required=True)
+    f.add_argument("--out", required=True, help="folder to put their photos in")
+    f.add_argument("--strictness", type=float, default=0.55)
+    f.add_argument("--include-possible", action="store_true",
+                   help="export possible matches too (default: they go to <out>/Check)")
+    f.add_argument("--by-year", action="store_true", help="<out>/<YYYY>/ subfolders")
+    f.add_argument("--mode", default="hardlink", choices=["hardlink", "copy"])
+    f.add_argument("--device", default="auto", choices=["auto", "cuda", "directml", "cpu"])
+    f.add_argument("--no-scan", action="store_true", help="only search photos scanned before")
+    f.set_defaults(fn=_cmd_find)
     p = sub.add_parser("people", help="list people")
     p.add_argument("root")
     p.add_argument("--all", action="store_true", help="include hidden people")

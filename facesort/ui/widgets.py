@@ -135,6 +135,8 @@ _ICON_PATHS = {
     "export": '<path d="M12 3v12M7 10l5 5 5-5M4 19h16"/>',
     "settings": '<circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2L10 21h4l.5-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+    "find": '<circle cx="10" cy="10" r="6"/><path d="M14.5 14.5L20 20"/><circle cx="10" cy="9" r="2"/><path d="M7 13.5c.8-1.2 1.8-1.7 3-1.7s2.2.5 3 1.7"/>',
+    "image-add": '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M21 16l-5-5-8 8"/><path d="M17 2v6M14 5h6"/>',
     "folder": '<path d="M3 6h6l2 2h10v11H3z"/>',
     "pause": '<path d="M9 5v14M15 5v14"/>',
     "play": '<path d="M7 5l12 7-12 7z"/>',
@@ -319,6 +321,7 @@ class NavButton(QAbstractButton):
         self.setText(text)
         self._icon = icon
         self._count: Optional[int] = None
+        self._tag: Optional[str] = None        # small pill such as "New"
         self._badge_style = badge_style
         self._hover = False
         self._kbd_focus = False
@@ -336,8 +339,15 @@ class NavButton(QAbstractButton):
         self._update_accessible()
         self.update()
 
+    def set_tag(self, text: Optional[str]) -> None:
+        self._tag = text or None
+        self._update_accessible()
+        self.update()
+
     def _update_accessible(self):
         t = self.text()
+        if getattr(self, "_tag", None):
+            t += f" ({self._tag})"
         if self._count is not None:
             t += f", {self._count}"
         self.setAccessibleName(t)
@@ -394,6 +404,20 @@ class NavButton(QAbstractButton):
         p.setFont(f)
         p.setPen(QColor("#FFFFFF" if on else (theme.TEXT_2 if enabled else "#5D636E")))
         right = self.width() - 10
+        if self._tag:
+            tf = theme.ui_font(11)
+            tw = QFontMetrics(tf).horizontalAdvance(self._tag)
+            bw, bh = tw + 12, 18
+            br = QRectF(right - bw, (self.height() - bh) / 2, bw, bh)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#23406E"))
+            p.drawRoundedRect(br, 9, 9)
+            p.setFont(tf)
+            p.setPen(QColor("#CFE0FF"))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, self._tag)
+            right = int(br.left()) - 6
+            p.setFont(f)
+            p.setPen(QColor("#FFFFFF" if on else (theme.TEXT_2 if enabled else "#5D636E")))
         if self._count is not None:
             txt = fmt_int(self._count)
             bf = theme.ui_font(12, QFont.Weight.DemiBold if self._badge_style == "amber" else QFont.Weight.Normal)

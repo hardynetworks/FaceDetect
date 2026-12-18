@@ -111,6 +111,8 @@ class RefFace:
     quality: float                # 0..1: size, sharpness, frontal-ness combined
     thumbnail: bytes              # square JPEG of the face crop (~160 px)
     embedding: "object" = field(repr=False, default=None)   # np.ndarray float32[512], normalised
+    angle: Literal["front", "left", "right", "unknown"] = "unknown"   # rough yaw of this face
+    face_id: Optional[int] = None         # library face id when the reference came from the library
 
 
 @dataclass
@@ -131,6 +133,9 @@ class ReferenceSet:
     weights: "object" = field(repr=False, default=None)     # np.ndarray float32[K]; weak refs count less
     strength: Literal["weak", "ok", "strong"] = "ok"
     strength_note: str = ""       # e.g. "Front, side and a younger photo. Add one from another decade to find more old pictures."
+    face_ids: list[int] = field(default_factory=list)   # library face ids used as references (if any)
+    person_id: Optional[int] = None       # set when all references are faces of one library person
+    negatives: "object" = field(repr=False, default=None)   # np.ndarray float32[M,512]: rejected faces
 
 
 @dataclass
@@ -157,6 +162,12 @@ class FindResult:
     matches: list[FindMatch]      # best per photo only (one match per photo), sorted by similarity desc
     searched_photos: int = 0
     seconds: float = 0.0
+    strictness: float = 0.55              # strictness the sure/possible split was made with
+    confirmed_ids: list[int] = field(default_factory=list)   # answers folded in by refine_find
+    rejected_ids: list[int] = field(default_factory=list)
+    cancelled: bool = False               # the search was stopped before it finished
+    base_reference: Optional["ReferenceSet"] = field(default=None, repr=False)  # before refinement
+    pool: "object" = field(default=None, repr=False)   # engine candidate faces (for fast refine)
 
     @property
     def sure(self) -> list[FindMatch]: return [m for m in self.matches if m.sure]
@@ -444,18 +455,21 @@ class Library:
         """Detect + fingerprint faces in the given photos (may be outside root).
         Blocking: call from a worker thread. Picks the best face per photo; for
         photos with several sizeable faces and no clear winner, status="pick"."""
-        raise NotImplementedError
+        from .engine.findperson import analyze_reference_photos
+        return analyze_reference_photos(self, paths, device)
 
     def reference_from_person(self, person_id: int, max_faces: int = 12) -> list[ReferencePhoto]:
         """Use an already-named person's best, most varied faces as references (fast, no detection)."""
-        raise NotImplementedError
+        from .engine.findperson import reference_from_person
+        return reference_from_person(self, person_id, max_faces)
 
     def build_reference(self, name: str, photos: list[ReferencePhoto],
                         chosen: Optional[dict[int, int]] = None) -> ReferenceSet:
         """chosen maps photo index -> face index for photos the user picked a face in.
         Skips photos with no face. Computes strength + strength_note (variety of angle,
         how similar the refs are to each other, count). Raises ValueError if no usable face."""
-        raise NotImplementedError
+        from .engine.findperson import build_reference
+        return build_reference(self, name, photos, chosen)
 
     def find_person(self, ref: ReferenceSet, options: FindOptions,
                     progress: Optional[ProgressCallback] = None,
@@ -465,13 +479,17 @@ class Library:
         (if scan_new_photos): run the normal scan pipeline on pending photos, scoring new
         faces as they come. Progress.faces_found = sure matches so far, Progress.people =
         possible matches so far (reused fields). Worker thread only."""
-        raise NotImplementedError
+        from .engine.findperson import find_person
+        return find_person(self, ref, options, progress, cancel, pause)
 
     def refine_find(self, result: FindResult, confirmed_face_ids: list[int],
                     rejected_face_ids: list[int], strictness: Optional[float] = None) -> FindResult:
         """Re-score using confirmed faces as extra references and rejected faces as
-        negatives. Confirmed stay sure; rejected are dropped. Fast (no detection)."""
-        raise NotImplementedError
+        negatives. Confirmed stay sure; rejected are dropped. Fast (no detection).
+        Answers are cumulative: those already folded into `result` are kept, and a
+        new answer for the same face replaces the old one."""
+        from .engine.findperson import refine_find
+        return refine_find(self, result, confirmed_face_ids, rejected_face_ids, strictness)
 
     def export_find(self, result: FindResult, options: FindExportOptions,
                     confirmed_face_ids: Optional[list[int]] = None,
@@ -481,15 +499,18 @@ class Library:
                     cancel: Optional[CancelToken] = None) -> dict[str, int]:
         """Export sure matches + confirmed possibles (minus removed/rejected). Unanswered
         possibles per options.unchecked. Same hard-link/copy/collision rules as export().
-        Returns {"exported", "check", "linked", "copied", "skipped", "errors"}."""
-        raise NotImplementedError
+        Returns {"exported", "check", "linked", "copied", "skipped", "errors"} (+ "fallbacks")."""
+        from .engine.findperson import export_find
+        return export_find(self, result, options, confirmed_face_ids, rejected_face_ids,
+                           removed_photo_ids, progress, cancel)
 
     def save_find_as_person(self, result: FindResult, name: str,
                             confirmed_face_ids: Optional[list[int]] = None,
                             rejected_face_ids: Optional[list[int]] = None) -> int:
         """Create (or reuse, if a person with this exact name exists) a named person
         and assign + lock the sure and confirmed faces. Returns person id."""
-        raise NotImplementedError
+        from .engine.findperson import save_find_as_person
+        return save_find_as_person(self, result, name, confirmed_face_ids, rejected_face_ids)
 
     # ---- helpers (not part of the UI contract) ----
     def export_dirs(self) -> list[str]:
